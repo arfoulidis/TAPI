@@ -204,4 +204,8 @@ Pressing `Ctrl+C` finishes any in-flight files, commits progress to SQLite, and 
 
 - **Back up first**: Take a snapshot or backup before your first large run.
 - **Clear caches**: If you use RunCloud Hub, Nginx FastCGI cache, OpenLiteSpeed cache, or Cloudflare, purge image/CDN caches afterward so visitors receive the newly compressed files.
+- **CPU control on busy servers**: Each worker caps child tools to 1 thread (`OMP_NUM_THREADS=1`, `OMP_WAIT_POLICY=PASSIVE`, `oxipng --threads 1`), so total CPU usage stays bounded to at most `--workers` cores. For an OS-level hard cap without `root`, pin cores with `taskset -c 0,1` (or use `--workers 1`):
+  ```bash
+  taskset -c 0,1 nice -n 19 ionice -c 3 python3 compress_images.py --workers 2 /home/<user>/webapps/<site>/wp-content/uploads
+  ```
 - **Re-running after new uploads**: Simply run the same command again—unchanged files are skipped immediately via SQLite, and only new or replaced uploads are processed.

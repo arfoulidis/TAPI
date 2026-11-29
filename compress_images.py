@@ -260,6 +260,16 @@ def create_temp_file(parent_dir: str, suffix: str) -> str:
     return path
 
 
+def build_tool_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    # Prevent OpenMP (pngquant/libgomp) and Rayon (oxipng) from spawning
+    # threads across every CPU core per worker.
+    env["OMP_NUM_THREADS"] = "1"
+    env["OMP_WAIT_POLICY"] = "PASSIVE"
+    env["RAYON_NUM_THREADS"] = "1"
+    return env
+
+
 def run_tool(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
@@ -267,6 +277,7 @@ def run_tool(cmd: List[str], timeout: int) -> subprocess.CompletedProcess:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=timeout,
+        env=build_tool_env(),
         check=False,
     )
 
