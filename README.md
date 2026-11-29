@@ -5,7 +5,7 @@ Batch-resizes and compresses `.jpg`, `.jpeg`, and `.png` images locally on a Lin
 ## Compression Pipeline
 
 - **Resize & EXIF orientation (`Pillow`)**: Fixes EXIF rotation before stripping metadata and resizes images larger than `2048px` on the longest side (configurable via `--max-dimension`).
-- **JPEG (`jpegoptim`)**: Progressive JPEG compression (`--max=82` by default), stripping EXIF, IPTC, and comments while keeping ICC color profiles.
+- **JPEG (`MozJPEG` preferred, `jpegoptim` fallback)**: Uses [MozJPEG](https://github.com/mozilla/mozjpeg) (`cjpeg` with trellis quantization and optimized progressive scans, or `jpegtran` for `--lossless`) automatically when installed—typically 5–15% smaller than `jpegoptim` at equal visual quality—while preserving ICC color profiles and stripping EXIF/IPTC/comments. Falls back cleanly to `jpegoptim` if MozJPEG is not installed (or for CMYK JPEGs in `auto` mode).
 - **PNG (`pngquant` + `oxipng`)**: Perceptual palette quantization (`--quality=65-85`, TinyPNG's core technique) followed by lossless optimization with [`oxipng`](https://github.com/oxipng/oxipng) (`-o 2 --strip safe --threads 1`).
 - **Safe live-server writes**: Writes to a temp file in the same directory and commits via atomic `os.replace()`, preserving file permissions (and `uid:gid` if run as `root`). Skips replacement if the file is not smaller (unless resized or rotated) or if the file was modified while compressing.
 - **Resumable tracking (`SQLite` WAL)**: Tracks `(path, mtime_ns, size)` so unchanged images are skipped on future runs while overwritten images are re-compressed automatically. Legacy `processed_files.db` and `processed_files.log` files are migrated automatically.
@@ -64,10 +64,25 @@ rm -rf /tmp/oxipng.tar.gz /tmp/oxipng-extract
 > export PATH="$HOME/.local/bin:$PATH"
 > ```
 
+### Install MozJPEG (Recommended for Best JPEG Compression)
+
+MozJPEG is not in standard Ubuntu `apt` repositories, so build static `cjpeg` and `jpegtran` binaries once into `/opt/mozjpeg/bin` (~30 seconds on multi-core servers; zero shared-library conflict with system `libjpeg` or PHP). `compress_images.py` detects `/opt/mozjpeg/bin/cjpeg` automatically; `jpegoptim` stays installed as a fallback (and handles CMYK JPEGs cleanly).
+
+```bash
+sudo apt-get update && sudo apt-get install -y build-essential cmake nasm git
+git clone --depth 1 https://github.com/mozilla/mozjpeg.git /tmp/mozjpeg
+cmake -S /tmp/mozjpeg -B /tmp/mozjpeg/build -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF -DPNG_SUPPORTED=OFF
+cmake --build /tmp/mozjpeg/build -j "$(nproc)" --target cjpeg-static jpegtran-static
+sudo mkdir -p /opt/mozjpeg/bin
+sudo install -m 0755 /tmp/mozjpeg/build/cjpeg-static /opt/mozjpeg/bin/cjpeg
+sudo install -m 0755 /tmp/mozjpeg/build/jpegtran-static /opt/mozjpeg/bin/jpegtran
+rm -rf /tmp/mozjpeg
+```
+
 ### Verify all tools are available
 
 ```bash
-python3 -c "import PIL; print('Pillow', PIL.__version__)" && jpegoptim --version && pngquant --version && oxipng --version
+python3 -c "import PIL; print('Pillow', PIL.__version__)" && /opt/mozjpeg/bin/cjpeg -version && jpegoptim --version && pngquant --version && oxipng --version
 ```
 
 ---
@@ -185,7 +200,8 @@ Pressing `Ctrl+C` finishes any in-flight files, commits progress to SQLite, and 
 | --- | --- | --- |
 | `directories` | *(required)* | One or more directories to scan recursively |
 | `--max-dimension` | `2048` | Resize images wider/taller than this in pixels (`0` disables resizing) |
-| `--jpeg-quality` | `82` | Max JPEG quality for `jpegoptim` (`1`–`100`) |
+| `--jpeg-quality` | `82` | JPEG quality for MozJPEG `cjpeg` / `jpegoptim --max` (`1`–`100`) |
+| `--jpeg-encoder` | `auto` | `auto` (prefers MozJPEG, falls back to `jpegoptim`), `mozjpeg`, or `jpegoptim` |
 | `--png-quality` | `65-85` | `pngquant` quality range (`MIN-MAX`) |
 | `--png-speed` | `3` | `pngquant` speed `1` (slowest/smallest) to `11` (fastest) |
 | `--lossless` | `false` | Lossless only (skips `pngquant` and `jpegoptim --max`) |

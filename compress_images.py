@@ -4,7 +4,7 @@ Local batch image resizer and compressor for Linux/RunCloud web servers.
 
 Matches TinyPNG-style compression locally using:
 - Pillow: EXIF-aware orientation fix and max-dimension resizing
-- jpegoptim: progressive JPEG compression with metadata stripping (keeps ICC)
+- MozJPEG (cjpeg/jpegtran) or jpegoptim fallback: progressive JPEG compression (keeps ICC)
 - pngquant + oxipng: palette quantization + lossless PNG optimization
 """
 
@@ -54,6 +54,10 @@ EXIF_ORIENTATION_TAG = 274
 
 @dataclasses.dataclass(frozen=True)
 class Tools:
+    mozjpeg_cjpeg: Optional[str]
+    mozjpeg_cjpeg_supports_icc: bool
+    mozjpeg_jpegtran: Optional[str]
+    mozjpeg_jpegtran_copy_icc: bool
     jpegoptim: Optional[str]
     pngquant: Optional[str]
     oxipng: Optional[str]
@@ -63,6 +67,7 @@ class Tools:
 class Config:
     max_dimension: int
     jpeg_quality: int
+    jpeg_encoder: str  # "auto", "mozjpeg", "jpegoptim"
     png_quality: str
     png_speed: int
     lossless: bool
@@ -91,29 +96,120 @@ def format_bytes(num_bytes: int) -> str:
     return f"{num_bytes} B"
 
 
-def detect_tools(lossless: bool) -> Tools:
+def probe_command_output(cmd: List[str], timeout: int = 5) -> str:
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (
+        proc.stdout.decode("utf-8", errors="replace")
+        + "\n"
+        + proc.stderr.decode("utf-8", errors="replace")
+    )
+
+
+def find_mozjpeg_binary(name: str, extra_names: Tuple[str, ...]) -> Optional[str]:
+    candidates: List[str] = [
+        f"/opt/mozjpeg/bin/{name}",
+        f"/opt/mozjpeg/bin/{name}-static",
+        f"/usr/local/bin/mozjpeg-{name}",
+    ]
+    for extra in extra_names:
+        found = shutil.which(extra)
+        if found:
+            candidates.append(found)
+
+    seen: Set[str] = set()
+    for candidate in candidates:
+        if not candidate or not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            continue
+        resolved = os.path.realpath(candidate)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        version_out = probe_command_output([candidate, "-version"])
+        if "mozjpeg" in version_out.lower():
+            return candidate
+    return None
+
+
+def detect_tools(lossless: bool, jpeg_encoder: str) -> Tools:
+    mozjpeg_cjpeg: Optional[str] = None
+    mozjpeg_cjpeg_supports_icc = False
+    mozjpeg_jpegtran: Optional[str] = None
+    mozjpeg_jpegtran_copy_icc = False
+
+    if jpeg_encoder != "jpegoptim":
+        mozjpeg_cjpeg = find_mozjpeg_binary("cjpeg", ("mozjpeg-cjpeg", "mozcjpeg", "cjpeg"))
+        if mozjpeg_cjpeg:
+            help_out = probe_command_output([mozjpeg_cjpeg, "-help"])
+            mozjpeg_cjpeg_supports_icc = "-icc" in help_out
+
+        mozjpeg_jpegtran = find_mozjpeg_binary(
+            "jpegtran", ("mozjpeg-jpegtran", "mozjpegtran", "jpegtran")
+        )
+        if mozjpeg_jpegtran:
+            help_out = probe_command_output([mozjpeg_jpegtran, "-help"])
+            mozjpeg_jpegtran_copy_icc = "-copy icc" in help_out
+
+    jpegoptim = shutil.which("jpegoptim") if jpeg_encoder != "mozjpeg" else None
+    pngquant = shutil.which("pngquant")
+    oxipng = shutil.which("oxipng")
+
     tools = Tools(
-        jpegoptim=shutil.which("jpegoptim"),
-        pngquant=shutil.which("pngquant"),
-        oxipng=shutil.which("oxipng"),
+        mozjpeg_cjpeg=mozjpeg_cjpeg,
+        mozjpeg_cjpeg_supports_icc=mozjpeg_cjpeg_supports_icc,
+        mozjpeg_jpegtran=mozjpeg_jpegtran,
+        mozjpeg_jpegtran_copy_icc=mozjpeg_jpegtran_copy_icc,
+        jpegoptim=jpegoptim,
+        pngquant=pngquant,
+        oxipng=oxipng,
     )
 
     missing_apt: List[str] = []
-    if not tools.jpegoptim:
-        missing_apt.append("jpegoptim")
+    missing_mozjpeg = False
+
+    if jpeg_encoder == "mozjpeg":
+        if lossless and not tools.mozjpeg_jpegtran:
+            missing_mozjpeg = True
+        elif not lossless and not tools.mozjpeg_cjpeg:
+            missing_mozjpeg = True
+    elif jpeg_encoder == "jpegoptim":
+        if not tools.jpegoptim:
+            missing_apt.append("jpegoptim")
+    else:  # auto
+        has_jpeg = bool(tools.mozjpeg_jpegtran or tools.jpegoptim) if lossless else bool(
+            tools.mozjpeg_cjpeg or tools.jpegoptim
+        )
+        if not has_jpeg:
+            missing_apt.append("jpegoptim")
+
     if not lossless and not tools.pngquant:
         missing_apt.append("pngquant")
 
     missing_any = list(missing_apt)
+    if missing_mozjpeg:
+        missing_any.append("mozjpeg (cjpeg/jpegtran)")
     if not tools.oxipng:
         missing_any.append("oxipng")
 
     if missing_any:
-        logging.error("Missing required local compression tools: %s", " ".join(missing_any))
+        logging.error("Missing required local compression tools: %s", ", ".join(missing_any))
         if missing_apt:
             logging.error(
                 "Install via apt: sudo apt-get update && sudo apt-get install -y %s",
                 " ".join(missing_apt),
+            )
+        if missing_mozjpeg:
+            logging.error(
+                "Build/install MozJPEG into /opt/mozjpeg (see README.md) or pass --jpeg-encoder jpegoptim"
             )
         if not tools.oxipng:
             logging.error(
@@ -351,6 +447,8 @@ def process_single_image(
                 )
 
             orig_dims = img.size
+            img_mode = img.mode
+            icc_profile = img.info.get("icc_profile")
             try:
                 orientation = img.getexif().get(EXIF_ORIENTATION_TAG)
             except Exception:
@@ -360,11 +458,33 @@ def process_single_image(
                 config.max_dimension > 0 and max(orig_dims) > config.max_dimension
             )
 
+            use_mozjpeg = False
+            if img_format == "JPEG":
+                if config.lossless:
+                    use_mozjpeg = (
+                        config.jpeg_encoder == "mozjpeg"
+                        or (config.jpeg_encoder == "auto" and tools.mozjpeg_jpegtran is not None)
+                    )
+                else:
+                    use_mozjpeg = (
+                        config.jpeg_encoder == "mozjpeg"
+                        or (config.jpeg_encoder == "auto" and tools.mozjpeg_cjpeg is not None)
+                    )
+                    # Prefer jpegoptim on CMYK JPEGs in auto mode to avoid CMYK-to-RGB color shift
+                    if use_mozjpeg and img_mode == "CMYK" and config.jpeg_encoder == "auto" and tools.jpegoptim:
+                        use_mozjpeg = False
+
+            needs_cmyk_convert = (
+                img_format == "JPEG"
+                and not config.lossless
+                and use_mozjpeg
+                and img_mode == "CMYK"
+            )
+
             resized_tmp: Optional[str] = None
             new_dims: Optional[Tuple[int, int]] = None
 
-            if needs_resize or needs_transpose:
-                icc_profile = img.info.get("icc_profile")
+            if needs_resize or needs_transpose or needs_cmyk_convert:
                 img.load()
                 working_img = ImageOps.exif_transpose(img) if needs_transpose else img
                 if needs_resize:
@@ -374,51 +494,100 @@ def process_single_image(
                     )
                     new_dims = working_img.size
 
-                suffix = ".jpg" if img_format == "JPEG" else ".png"
-                resized_tmp = create_temp_file(parent_dir, suffix)
-                temp_files.append(resized_tmp)
-
-                save_kwargs = {}
-                if icc_profile:
-                    save_kwargs["icc_profile"] = icc_profile
-
-                if img_format == "JPEG":
-                    if working_img.mode not in ("L", "RGB", "CMYK"):
+                if img_format == "JPEG" and use_mozjpeg and not config.lossless:
+                    # Feed lossless PPM directly to MozJPEG cjpeg to avoid double JPEG encoding
+                    if working_img.mode == "CMYK":
+                        icc_profile = None
+                    if working_img.mode not in ("RGB", "L"):
                         working_img = working_img.convert("RGB")
-                    # High quality intermediate JPEG before jpegoptim applies final target quality
-                    working_img.save(
-                        resized_tmp,
-                        format="JPEG",
-                        quality=95,
-                        subsampling=0,
-                        **save_kwargs,
-                    )
+                    resized_tmp = create_temp_file(parent_dir, ".ppm")
+                    temp_files.append(resized_tmp)
+                    working_img.save(resized_tmp, format="PPM")
                 else:
-                    working_img.save(resized_tmp, format="PNG", **save_kwargs)
+                    suffix = ".jpg" if img_format == "JPEG" else ".png"
+                    resized_tmp = create_temp_file(parent_dir, suffix)
+                    temp_files.append(resized_tmp)
+
+                    save_kwargs = {}
+                    if icc_profile:
+                        save_kwargs["icc_profile"] = icc_profile
+
+                    if img_format == "JPEG":
+                        if working_img.mode not in ("L", "RGB", "CMYK"):
+                            working_img = working_img.convert("RGB")
+                        # High quality intermediate JPEG before jpegoptim/jpegtran runs
+                        working_img.save(
+                            resized_tmp,
+                            format="JPEG",
+                            quality=95,
+                            subsampling=0,
+                            **save_kwargs,
+                        )
+                    else:
+                        working_img.save(resized_tmp, format="PNG", **save_kwargs)
 
         source_for_tools = resized_tmp if resized_tmp else image_path
 
         if img_format == "JPEG":
             work_tmp = create_temp_file(parent_dir, ".jpg")
             temp_files.append(work_tmp)
-            shutil.copyfile(source_for_tools, work_tmp)
 
-            cmd = [
-                tools.jpegoptim,
-                "--all-progressive",
-                "--strip-com",
-                "--strip-exif",
-                "--strip-iptc",
-                "--quiet",
-            ]
-            if not config.lossless:
-                cmd.append(f"--max={config.jpeg_quality}")
-            cmd.extend(["--", work_tmp])
+            if use_mozjpeg and not config.lossless:
+                cmd = [
+                    tools.mozjpeg_cjpeg,
+                    "-quality",
+                    str(config.jpeg_quality),
+                    "-progressive",
+                    "-optimize",
+                ]
+                if icc_profile and tools.mozjpeg_cjpeg_supports_icc:
+                    icc_tmp = create_temp_file(parent_dir, ".icc")
+                    temp_files.append(icc_tmp)
+                    with open(icc_tmp, "wb") as icc_handle:
+                        icc_handle.write(icc_profile)
+                    cmd.extend(["-icc", icc_tmp])
+                cmd.extend(["-outfile", work_tmp, source_for_tools])
 
-            proc = run_tool(cmd, config.tool_timeout)
-            if proc.returncode != 0:
-                stderr = proc.stderr.decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"jpegoptim failed ({proc.returncode}): {stderr}")
+                proc = run_tool(cmd, config.tool_timeout)
+                if proc.returncode != 0:
+                    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"mozjpeg cjpeg failed ({proc.returncode}): {stderr}")
+
+            elif use_mozjpeg and config.lossless:
+                copy_mode = "icc" if tools.mozjpeg_jpegtran_copy_icc else "none"
+                cmd = [
+                    tools.mozjpeg_jpegtran,
+                    "-copy",
+                    copy_mode,
+                    "-optimize",
+                    "-progressive",
+                    "-outfile",
+                    work_tmp,
+                    source_for_tools,
+                ]
+                proc = run_tool(cmd, config.tool_timeout)
+                if proc.returncode != 0:
+                    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"mozjpeg jpegtran failed ({proc.returncode}): {stderr}")
+
+            else:
+                shutil.copyfile(source_for_tools, work_tmp)
+                cmd = [
+                    tools.jpegoptim,
+                    "--all-progressive",
+                    "--strip-com",
+                    "--strip-exif",
+                    "--strip-iptc",
+                    "--quiet",
+                ]
+                if not config.lossless:
+                    cmd.append(f"--max={config.jpeg_quality}")
+                cmd.extend(["--", work_tmp])
+
+                proc = run_tool(cmd, config.tool_timeout)
+                if proc.returncode != 0:
+                    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"jpegoptim failed ({proc.returncode}): {stderr}")
             candidate_tmp = work_tmp
 
         else:
@@ -620,7 +789,13 @@ def parse_args() -> argparse.Namespace:
         "--jpeg-quality",
         type=int,
         default=DEFAULT_JPEG_QUALITY,
-        help=f"Max JPEG quality for jpegoptim (1-100). Default: {DEFAULT_JPEG_QUALITY}.",
+        help=f"JPEG quality for MozJPEG cjpeg / jpegoptim --max (1-100). Default: {DEFAULT_JPEG_QUALITY}.",
+    )
+    parser.add_argument(
+        "--jpeg-encoder",
+        choices=("auto", "mozjpeg", "jpegoptim"),
+        default="auto",
+        help="JPEG encoder: auto (prefers MozJPEG, falls back to jpegoptim), mozjpeg, or jpegoptim. Default: auto.",
     )
     parser.add_argument(
         "--png-quality",
@@ -695,10 +870,22 @@ def main() -> int:
         stream=sys.stdout,
     )
 
-    tools = detect_tools(args.lossless)
+    tools = detect_tools(args.lossless, args.jpeg_encoder)
+    if args.lossless:
+        jpeg_desc = (
+            f"mozjpeg ({tools.mozjpeg_jpegtran})"
+            if (args.jpeg_encoder == "mozjpeg" or (args.jpeg_encoder == "auto" and tools.mozjpeg_jpegtran))
+            else f"jpegoptim ({tools.jpegoptim})"
+        )
+    else:
+        jpeg_desc = (
+            f"mozjpeg ({tools.mozjpeg_cjpeg})"
+            if (args.jpeg_encoder == "mozjpeg" or (args.jpeg_encoder == "auto" and tools.mozjpeg_cjpeg))
+            else f"jpegoptim ({tools.jpegoptim})"
+        )
     logging.info(
-        "Tools ready: jpegoptim=%s, pngquant=%s, oxipng=%s",
-        tools.jpegoptim,
+        "Tools ready: jpeg=%s, pngquant=%s, oxipng=%s",
+        jpeg_desc,
         tools.pngquant if not args.lossless else "disabled (--lossless)",
         tools.oxipng,
     )
@@ -743,6 +930,7 @@ def main() -> int:
         config = Config(
             max_dimension=args.max_dimension,
             jpeg_quality=args.jpeg_quality,
+            jpeg_encoder=args.jpeg_encoder,
             png_quality=args.png_quality,
             png_speed=args.png_speed,
             lossless=args.lossless,
